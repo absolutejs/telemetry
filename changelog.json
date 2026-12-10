@@ -1,0 +1,30 @@
+{
+	"contract": 1,
+	"name": "@absolutejs/telemetry",
+	"releases": [
+		{
+			"changes": [
+				{
+					"kind": "breaking",
+					"migration": {
+						"instruction": "Upgrade drizzle-orm (and drizzle-kit) to 1.0.0-rc.6 alongside this release.",
+						"manual": true
+					},
+					"summary": "@absolutejs/telemetry/drizzle now requires drizzle-orm 1.0.0-rc.6 or later: its table types are built on rc.6's table config",
+					"symbols": [
+						"telemetrySpans",
+						"telemetryDrizzleSchema",
+						"createDrizzleTraceStore",
+						"CreateDrizzleTraceStoreOptions"
+					]
+				},
+				{
+					"kind": "fixed",
+					"summary": "telemetrySpans and telemetryDrizzleSchema are assignable to PgTable under drizzle-orm 1.0.0-rc.6 again: the declarations are rebuilt against rc.6, whose table config carries the isAlias field rc.5 made required. The trace store's queries were audited against every rc.5 and rc.6 breaking change and needed no change."
+				}
+			],
+			"date": "2026-12-10",
+			"version": "0.4.0"
+		}
+	]
+}
