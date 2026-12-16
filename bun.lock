@@ -8,7 +8,7 @@
         "@absolutejs/handoff": "^0.1.1",
       },
       "devDependencies": {
-        "@absolutejs/changelog": "^0.10.0",
+        "@absolutejs/changelog": "^0.10.3",
         "@electric-sql/pglite": "0.3.14",
         "@types/bun": "1.3.14",
         "drizzle-orm": "1.0.0-rc.6",
@@ -24,7 +24,7 @@
     },
   },
   "packages": {
-    "@absolutejs/changelog": ["@absolutejs/changelog@0.10.0", "", { "dependencies": { "typescript": "^5.8.3" }, "bin": { "absolute-changelog": "dist/cli.js" } }, "sha512-B0IVqK1tMRAtshuj1dhAPOsiMfnq1ZuCoUNKVv2SxWMBCp2ce4PkkQUyQb1++G1Q7niyurzHGGT+UfuP+EQ0kA=="],
+    "@absolutejs/changelog": ["@absolutejs/changelog@0.10.3", "", { "dependencies": { "typescript": "^5.8.3" }, "bin": { "absolute-changelog": "dist/cli.js" } }, "sha512-gmDppNrcxGyyymcGBQ4odDmL3vYxGTlRposTprIe4T8fjJ+PHL6YGr0USeB21wdrYPCReC+DC2RfQU/eb2QMmQ=="],
 
     "@absolutejs/handoff": ["@absolutejs/handoff@0.1.1", "", { "dependencies": { "@absolutejs/manifest": "0.9.0", "@sinclair/typebox": "0.34.52" } }, "sha512-Adgo9Wtis+wxglPw8fJfNNZ7HbbpoEb/kS1KG+b8BgJYuIfE9atLUiiHYiT03+NdL1JgIvTf0vbfSB4TmtzArg=="],
 
