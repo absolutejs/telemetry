@@ -5,6 +5,63 @@
 		{
 			"changes": [
 				{
+					"kind": "fixed",
+					"summary": "An `additionalAttributes` that throws no longer fails the agent's event; the span goes without the extras.",
+					"symbols": [
+						"createAgentTelemetryObserver"
+					]
+				},
+				{
+					"kind": "fixed",
+					"summary": "The OTLP provider dropped a batch whenever the collector was away. It now keeps the batch and sends it up to 5 times with growing pauses, stops waiting after `timeoutMs` (10 seconds), and counts spans a collector refuses out of a batch.",
+					"symbols": [
+						"createOtlpTracerProvider",
+						"OtlpExporterOptions"
+					]
+				},
+				{
+					"kind": "fixed",
+					"summary": "Exported spans follow the OTLP JSON encoding: status codes are numbers, and span kinds are no longer one off (a server span arrived as internal). Spans made with `startActiveSpan` carry their own tracer's name instead of the newest tracer's, and fractional times no longer throw.",
+					"symbols": [
+						"createOtlpTracerProvider"
+					]
+				},
+				{
+					"kind": "fixed",
+					"summary": "Calling `flush` or `shutdown` during an export froze the process when more spans were waiting, and returned too early when none were. Both now wait for the export in progress.",
+					"symbols": [
+						"createOtlpTracerProvider"
+					]
+				},
+				{
+					"kind": "added",
+					"summary": "Health checks for a status page, from `@absolutejs/telemetry/health`: sending and storing traces, lost spans, backlog, reading, cleanup and callbacks. Needs `@absolutejs/health` 0.6 or 0.7, an optional peer.",
+					"symbols": [
+						"createTelemetryHealthChecks"
+					]
+				},
+				{
+					"kind": "fixed",
+					"summary": "A full memory store no longer sorts every span once per span it replaces.",
+					"symbols": [
+						"createMemoryTraceStore"
+					]
+				},
+				{
+					"kind": "fixed",
+					"summary": "A span without a valid id no longer loses its whole batch, NUL characters PostgreSQL refuses are removed, `forceFlush` and `shutdown` wait for writes in progress, and a throwing `onError` no longer leaves the caller without an answer.",
+					"symbols": [
+						"createTraceStoreSpanExporter",
+						"projectStoredSpan"
+					]
+				}
+			],
+			"date": "2026-12-19",
+			"version": "0.4.2"
+		},
+		{
+			"changes": [
+				{
 					"kind": "added",
 					"summary": "Expose a contract 2 package manifest for discovery by developers, agent catalogs and Doctor."
 				}

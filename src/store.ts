@@ -1,3 +1,11 @@
+import {
+  recordSpans,
+  recordTelemetryFailure,
+  recordTelemetryProblem,
+  recordTelemetrySuccess,
+  startTelemetryWait,
+} from "./healthLog";
+
 export type TelemetryAttributeScalar = boolean | number | string;
 
 export type TelemetryAttributeValue =
@@ -194,8 +202,9 @@ const PAYLOAD_ATTRIBUTE =
 const validTraceId = (value: string) => /^[0-9a-f]{32}$/i.test(value);
 const validSpanId = (value: string) => /^[0-9a-f]{16}$/i.test(value);
 
+/* PostgreSQL refuses a NUL in text, and one would lose the whole batch. */
 const bounded = (value: string, maximum: number) =>
-  value.length <= maximum ? value : value.slice(0, maximum);
+  value.replaceAll("\0", "").slice(0, maximum);
 
 const sanitizeUrl = (value: string) => {
   try {
@@ -350,42 +359,97 @@ export const projectStoredSpan = (
   };
 };
 
+const asError = (error: unknown) =>
+  error instanceof Error ? error : new Error(String(error));
+
 export const createTraceStoreSpanExporter = (options: {
   onError?: (error: unknown, batchSize: number) => void;
   projection?: StoredSpanProjectionOptions;
   store: TraceStore;
 }): TraceStoreSpanExporter => {
   let closed = false;
+  const writing = new Set<Promise<void>>();
+  const settled = async () => {
+    await Promise.all(writing);
+  };
+  /* One unreadable span must not lose the others in its batch. */
+  const project = (spans: ReadableSpanLike[]) => {
+    let unreadable: unknown;
+    const projected = spans.flatMap((span) => {
+      try {
+        return [projectStoredSpan(span, options.projection)];
+      } catch (error) {
+        unreadable ??= error;
+
+        return [];
+      }
+    });
+
+    return { projected, unreadable };
+  };
+  const report = (error: unknown, size: number) => {
+    try {
+      options.onError?.(error, size);
+    } catch (hookError) {
+      recordTelemetryFailure("callbacks", "onError", hookError);
+
+      return;
+    }
+    if (options.onError) recordTelemetrySuccess("callbacks", "onError");
+  };
+  const store = async (
+    spans: ReadableSpanLike[],
+    callback: (result: SpanExportResult) => void,
+  ) => {
+    const over = startTelemetryWait("storage");
+    try {
+      const { projected, unreadable } = project(spans);
+      const lost = spans.length - projected.length;
+      if (projected.length > 0 || lost === 0)
+        await options.store.write(projected);
+      recordSpans(projected.length, lost);
+      if (lost === 0) recordTelemetrySuccess("storage", "spans");
+      else {
+        recordTelemetryProblem("storage", "spans", "invalid");
+        report(unreadable, lost);
+      }
+      over();
+      callback(
+        projected.length > 0 || lost === 0
+          ? { code: 0 }
+          : { code: 1, error: asError(unreadable) },
+      );
+    } catch (error) {
+      over();
+      recordTelemetryFailure("storage", "spans", error);
+      recordSpans(0, spans.length);
+      report(error, spans.length);
+      callback({ code: 1, error: asError(error) });
+    }
+  };
   return {
     export: (spans, callback) => {
       if (closed) {
+        recordSpans(0, spans.length);
         callback({
           code: 1,
           error: new Error("Trace store exporter is closed"),
         });
         return;
       }
-      void Promise.resolve()
-        .then(() =>
-          options.store.write(
-            spans.map((span) => projectStoredSpan(span, options.projection)),
-          ),
+      const write: Promise<void> = store(spans, callback)
+        // The caller's callback threw; the spans are dealt with.
+        .catch((error: unknown) =>
+          recordTelemetryFailure("callbacks", "exported", error),
         )
-        .then(
-          () => callback({ code: 0 }),
-          (error: unknown) => {
-            options.onError?.(error, spans.length);
-            callback({
-              code: 1,
-              error: error instanceof Error ? error : new Error(String(error)),
-            });
-          },
-        );
+        .finally(() => void writing.delete(write));
+      writing.add(write);
     },
-    forceFlush: () => Promise.resolve(),
+    forceFlush: settled,
     shutdown: () => {
       closed = true;
-      return Promise.resolve();
+
+      return settled();
     },
   };
 };
@@ -706,11 +770,9 @@ export const createMemoryTraceStore = (options: { maxSpans?: number } = {}) => {
     },
     write: async (batch) => {
       for (const span of batch) spans.set(keyOf(span), span);
-      while (spans.size > maximum) {
-        const oldest = ordered()[0];
-        if (!oldest) break;
-        spans.delete(keyOf(oldest));
-      }
+      const extra = spans.size - maximum;
+      if (extra > 0)
+        for (const span of ordered().slice(0, extra)) spans.delete(keyOf(span));
     },
   };
   return store;

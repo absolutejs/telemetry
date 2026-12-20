@@ -1,6 +1,6 @@
 {
   "name": "@absolutejs/telemetry",
-  "version": "0.4.1",
+  "version": "0.4.2",
   "description": "Tiny shared OpenTelemetry substrate for the AbsoluteJS ecosystem. Type-replicates @opentelemetry/api's Tracer/Span shape, ships noop implementations + a tracerOrNoop helper + a zero-dep OTLP-HTTP-JSON span exporter (/otlp-http subpath), and pins ABS_ATTRS semantic conventions so spans from runtime / sync / queue / router / secrets all use the same attribute names.",
   "repository": {
     "type": "git",
@@ -27,7 +27,7 @@
     "absolutejs"
   ],
   "scripts": {
-    "build": "rm -rf dist && bun build src/index.ts src/otlpHttp.ts src/agent.ts src/store.ts src/drizzle.ts --outdir dist --root src --sourcemap --target=bun --external @absolutejs/handoff --external drizzle-orm --external 'drizzle-orm/*' && tsc --project tsconfig.build.json",
+    "build": "rm -rf dist && bun build src/index.ts src/otlpHttp.ts src/agent.ts src/store.ts src/drizzle.ts src/health.ts --outdir dist --root src --sourcemap --target=bun --external @absolutejs/handoff --external drizzle-orm --external 'drizzle-orm/*' && tsc --project tsconfig.build.json",
     "test": "bun test",
     "typecheck": "tsc --noEmit",
     "check:package": "bun run typecheck && bun run build && bun run test && absolute-changelog check",
@@ -39,6 +39,7 @@
     "@absolutejs/handoff": "^0.1.1"
   },
   "devDependencies": {
+    "@absolutejs/health": "0.7.0",
     "@absolutejs/changelog": "^0.10.3",
     "@electric-sql/pglite": "0.3.14",
     "@types/bun": "1.3.14",
@@ -67,6 +68,11 @@
       "import": "./dist/drizzle.js",
       "default": "./dist/drizzle.js"
     },
+    "./health": {
+      "types": "./dist/health.d.ts",
+      "import": "./dist/health.js",
+      "default": "./dist/health.js"
+    },
     "./manifest": {
       "types": "./manifest.d.mts",
       "import": "./manifest.mjs",
@@ -75,9 +81,13 @@
     "./manifest.json": "./manifest.json"
   },
   "peerDependencies": {
+    "@absolutejs/health": ">=0.6.0 <0.8.0",
     "drizzle-orm": ">=1.0.0-rc.6 <2"
   },
   "peerDependenciesMeta": {
+    "@absolutejs/health": {
+      "optional": true
+    },
     "drizzle-orm": {
       "optional": true
     }

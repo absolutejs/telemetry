@@ -26,7 +26,7 @@ and picks its own attribute names.
 optional `tracerProvider?: TracerProvider`. Internally it calls:
 
 ```ts
-const tracer = tracerOrNoop(options.tracerProvider, '@absolutejs/<pkg>');
+const tracer = tracerOrNoop(options.tracerProvider, "@absolutejs/<pkg>");
 ```
 
 and uses `tracer.startActiveSpan(name, options, fn)` in hot paths.
@@ -76,7 +76,11 @@ the same `TraceAnalyticsStore` interface for local development and tests.
 ### As a substrate-package author
 
 ```ts
-import { tracerOrNoop, ABS_ATTRS, type TracerProvider } from '@absolutejs/telemetry';
+import {
+  tracerOrNoop,
+  ABS_ATTRS,
+  type TracerProvider,
+} from "@absolutejs/telemetry";
 
 export type MyPackageOptions = {
   // existing options...
@@ -84,12 +88,12 @@ export type MyPackageOptions = {
 };
 
 export const createMyPackage = (options: MyPackageOptions) => {
-  const tracer = tracerOrNoop(options.tracerProvider, '@absolutejs/my-package');
+  const tracer = tracerOrNoop(options.tracerProvider, "@absolutejs/my-package");
 
   return {
     doWork: async (input: string) => {
       return tracer.startActiveSpan(
-        'my-package.doWork',
+        "my-package.doWork",
         { attributes: { [ABS_ATTRS.tenant]: input } },
         async (span) => {
           try {
@@ -101,7 +105,7 @@ export const createMyPackage = (options: MyPackageOptions) => {
           } finally {
             span.end();
           }
-        }
+        },
       );
     },
   };
@@ -115,10 +119,12 @@ case.
 ### As a consumer wiring it all together
 
 ```ts
-import { NodeTracerProvider } from '@opentelemetry/sdk-node';
-import { createMyPackage } from '@absolutejs/my-package';
+import { NodeTracerProvider } from "@opentelemetry/sdk-node";
+import { createMyPackage } from "@absolutejs/my-package";
 
-const tracerProvider = new NodeTracerProvider({ /* exporter, sampler, etc */ });
+const tracerProvider = new NodeTracerProvider({
+  /* exporter, sampler, etc */
+});
 tracerProvider.register();
 
 const pkg = createMyPackage({ tracerProvider });
@@ -144,12 +150,12 @@ Wrap an async (or sync) callback in a span that auto-sets:
 ```ts
 const result = await withSpan(
   tracer,
-  'sync.runMutation',
-  { attributes: { [ABS_ATTRS.mutation]: 'createIssue' } },
+  "sync.runMutation",
+  { attributes: { [ABS_ATTRS.mutation]: "createIssue" } },
   async (span) => {
     span.setAttribute(ABS_ATTRS.mutationAttempt, 1);
-    return await engine.runMutation('createIssue', args, ctx);
-  }
+    return await engine.runMutation("createIssue", args, ctx);
+  },
 );
 ```
 
@@ -225,6 +231,38 @@ a real OTel `TracerProvider` satisfies these types structurally.
 `handoffSpanAttributes()` and `handoffSummarySpanAttributes()` project
 `@absolutejs/handoff` evidence into these conventions without copying messages,
 references, external ids, raw payloads, or customer data into spans.
+
+## Health checks
+
+`@absolutejs/telemetry/health` gives a status page its checks, for
+[`@absolutejs/health`](https://github.com/absolutejs/health):
+
+```ts
+import { createHealthChecker } from "@absolutejs/health";
+import { createTelemetryHealthChecks } from "@absolutejs/telemetry/health";
+
+const checker = createHealthChecker({ checks: createTelemetryHealthChecks() });
+```
+
+| Check                 | Warns                                                                  | Fails                                                                        |
+| --------------------- | ---------------------------------------------------------------------- | ---------------------------------------------------------------------------- |
+| `telemetry_export`    | 1% of a provider's batches failed, or one hasn't finished for a minute | 3 in a row or half of them; at once for a refused key                        |
+| `telemetry_storage`   | the same, for the trace store's writes                                 | 3 in a row or half of them; at once for a refused password or missing tables |
+| `telemetry_lost`      | any span was lost for good, in the last hour                           | half of at least 20                                                          |
+| `telemetry_backlog`   | a provider's queue is half full                                        | 90%                                                                          |
+| `telemetry_reading`   | reading traces from the Drizzle store failed                           | as `telemetry_storage`                                                       |
+| `telemetry_cleanup`   | `prune` on the Drizzle store failed                                    | as `telemetry_storage`                                                       |
+| `telemetry_callbacks` | `onError` or `additionalAttributes` threw (each is judged by itself)   | 3 in a row or half of them                                                   |
+
+All of them are for the team; `describe` can make one public. Everything records
+as it runs, quiet is never broken, and messages never hold endpoints or anything
+from a span. The official OpenTelemetry SDK's own exporters aren't seen; spans
+it sends through `createTraceStoreSpanExporter` are.
+
+Options: `windowMs` (5 min), `failAfter` (3), `warnShare` (0.01),
+`stuckAfterMs` (1 min), `graceMs` (2 min after start, while a failing check
+passes with `observed.wouldBe`), `exclude`, `describe` and `group`. The log is
+per process: each instance reports what it saw itself.
 
 ## License
 

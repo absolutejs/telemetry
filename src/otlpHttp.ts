@@ -38,6 +38,14 @@ import type {
 	Tracer,
 	TracerProvider
 } from './index';
+import {
+	recordSpans,
+	recordTelemetryFailure,
+	recordTelemetryProblem,
+	recordTelemetrySuccess,
+	startTelemetryWait,
+	watchQueue
+} from './healthLog';
 import { SpanStatusCode } from './index';
 
 // =============================================================================
@@ -94,9 +102,13 @@ export type OtlpExporterOptions = {
 		generateTraceId: () => string;
 		generateSpanId: () => string;
 	};
+	/** How long one export may take. Default 10_000 ms. */
+	timeoutMs?: number;
 	/**
-	 * Per-export error handler. Default `console.warn`. The exporter
-	 * does NOT retry — implement that here if you need it.
+	 * Per-export error handler. Default `console.warn`. A batch the
+	 * collector couldn't take (no connection, 408, 429, 502, 503, 504) is
+	 * kept and sent again, up to 5 times with growing pauses; it counts
+	 * towards `maxQueueSize` while it waits.
 	 */
 	onError?: (error: unknown, batchSize: number) => void;
 };
@@ -119,7 +131,8 @@ export type OtlpProviderMetrics = {
 };
 
 export type OtlpTracerProvider = TracerProvider & {
-	/** Drain the in-memory queue with one POST. */
+	/** Send everything that is waiting, after the export in progress. Stops at
+	 *  the first batch that has to be sent again later. */
 	flush: () => Promise<void>;
 	/**
 	 * Stop scheduling exports, drain the queue, mark the provider
@@ -239,11 +252,15 @@ const encodeResource = (
 	return { attributes: encodeAttributes(attrs) };
 };
 
-const statusCodeName: Record<number, 'STATUS_CODE_OK' | 'STATUS_CODE_ERROR' | 'STATUS_CODE_UNSET'> = {
-	[SpanStatusCode.ERROR]: 'STATUS_CODE_ERROR',
-	[SpanStatusCode.OK]: 'STATUS_CODE_OK',
-	[SpanStatusCode.UNSET]: 'STATUS_CODE_UNSET'
-};
+/* OTLP numbers its kinds from 1 (0 is "unspecified"); the API's start at 0.
+ * Its JSON encoding takes enum numbers only, never their names. */
+const otlpKind = (kind: number) => kind + 1;
+
+/* The app's clock may give fractions, which BigInt refuses. */
+const nanoseconds = (milliseconds: number) =>
+	Number.isFinite(milliseconds)
+		? BigInt(Math.round(milliseconds * 1_000)) * 1_000n
+		: defaultHrClock();
 
 const buildBatchPayload = (
 	spans: ReadonlyArray<EndedSpan>,
@@ -280,7 +297,7 @@ const buildBatchPayload = (
 					name: event.name,
 					timeUnixNano: event.time.toString()
 				})),
-				kind: span.kind,
+				kind: otlpKind(span.kind),
 				name: span.name,
 				...(span.parentSpanId !== undefined
 					? { parentSpanId: span.parentSpanId }
@@ -288,7 +305,7 @@ const buildBatchPayload = (
 				spanId: span.spanId,
 				startTimeUnixNano: span.startTime.toString(),
 				status: {
-					code: statusCodeName[span.status.code] ?? 'STATUS_CODE_UNSET',
+					code: span.status.code,
 					...(span.status.message !== undefined
 						? { message: span.status.message }
 						: {})
@@ -329,11 +346,49 @@ const defaultHrClock = (): bigint => {
 	// sub-ms precision on Node/Bun. The combination is "stable wall clock
 	// + monotonic sub-ms offset" — close enough for span timestamps.
 	const ms = BigInt(Date.now()) * 1_000_000n;
-	if (typeof process !== 'undefined' && typeof process.hrtime?.bigint === 'function') {
+	if (
+		typeof process !== 'undefined' &&
+		typeof process.hrtime?.bigint === 'function'
+	) {
 		const nano = process.hrtime.bigint();
 		return ms + (nano % 1_000_000n);
 	}
 	return ms;
+};
+
+const FIRST_RETRY_MS = 1_000;
+const LAST_RETRY_MS = 30_000;
+const MAX_ATTEMPTS = 5;
+/* https://opentelemetry.io/docs/specs/otlp/#retryable-response-codes */
+const RETRYABLE: ReadonlySet<number> = new Set([408, 429, 502, 503, 504]);
+
+const retryAfterMs = (response: Response): number => {
+	const header = response.headers?.get('retry-after');
+	if (!header) return 0;
+	const seconds = Number(header);
+	const pause = Number.isFinite(seconds)
+		? seconds * 1_000
+		: Date.parse(header) - Date.now();
+
+	return Number.isFinite(pause) ? Math.max(0, pause) : 0;
+};
+
+/** A collector can answer 200 and still refuse some of the spans. */
+const rejectedSpans = async (response: Response): Promise<number> => {
+	try {
+		const body: unknown = JSON.parse(await response.text());
+		const partial =
+			body instanceof Object ? Reflect.get(body, 'partialSuccess') : undefined;
+		const rejected =
+			partial instanceof Object
+				? Number(Reflect.get(partial, 'rejectedSpans'))
+				: 0;
+
+		return Number.isInteger(rejected) && rejected > 0 ? rejected : 0;
+	} catch {
+		// An empty or protobuf body says nothing was refused.
+		return 0;
+	}
 };
 
 export const createOtlpTracerProvider = (
@@ -344,7 +399,6 @@ export const createOtlpTracerProvider = (
 	const maxQueueSize = options.maxQueueSize ?? 2048;
 	const sampleRatio = options.sampleRatio ?? 1.0;
 	const fetcher = options.fetch ?? fetch;
-	const clock = options.clock ?? Date.now;
 	const hrClock = options.hrClock ?? defaultHrClock;
 	const idGen = options.idGenerator ?? defaultIdGenerator;
 	const onError =
@@ -352,7 +406,11 @@ export const createOtlpTracerProvider = (
 		((error, size) =>
 			console.warn(`[telemetry/otlp] export failed for ${size} spans:`, error));
 
+	const timeoutMs = options.timeoutMs ?? 10_000;
+	const part = options.serviceName;
 	const queue: EndedSpan[] = [];
+	/* A batch the collector couldn't take yet. */
+	let held: { attempts: number; spans: EndedSpan[] } | undefined;
 	const counters: OtlpProviderMetrics = {
 		batchErrors: 0,
 		batches: 0,
@@ -364,86 +422,205 @@ export const createOtlpTracerProvider = (
 	};
 	let closed = false;
 	let scheduled: ReturnType<typeof setTimeout> | undefined;
-	let inFlight = false;
+	let running: Promise<boolean> | undefined;
+	let resumeAt = 0;
+	watchQueue(counters, maxQueueSize);
+
+	const waiting = () => queue.length + (held?.spans.length ?? 0);
+	const count = () => {
+		counters.queued = waiting();
+	};
+
+	const schedule = (delay: number): void => {
+		if (closed || scheduled !== undefined || waiting() === 0) return;
+		scheduled = setTimeout(() => {
+			scheduled = undefined;
+			void exportBatch();
+		}, delay);
+	};
 
 	const enqueue = (span: EndedSpan): void => {
-		if (closed) return;
-		if (queue.length >= maxQueueSize) {
+		if (closed) {
+			recordSpans(0, 1);
+			return;
+		}
+		if (waiting() >= maxQueueSize) {
 			counters.droppedDueToQueueLimit += 1;
+			recordSpans(0, 1);
 			return;
 		}
 		queue.push(span);
-		counters.queued = queue.length;
-		if (queue.length >= maxBatchSize) {
+		count();
+		if (queue.length >= maxBatchSize && Date.now() >= resumeAt)
 			void exportBatch();
-		} else if (scheduled === undefined) {
-			scheduled = setTimeout(() => {
-				scheduled = undefined;
-				void exportBatch();
-			}, scheduledDelayMs);
-		}
+		else schedule(scheduledDelayMs);
 	};
 
-	const exportBatch = async (): Promise<void> => {
-		if (inFlight) return;
-		const batch = queue.splice(0, maxBatchSize);
-		counters.queued = queue.length;
-		if (batch.length === 0) return;
-		inFlight = true;
+	const report = (error: unknown, size: number): void => {
 		try {
-			const payload = buildBatchPayload(
-				batch,
-				options.serviceName,
-				options.serviceVersion,
-				options.resourceAttributes ?? {}
-			);
+			onError(error, size);
+		} catch (hookError) {
+			recordTelemetryFailure('callbacks', 'onError', hookError);
+			return;
+		}
+		recordTelemetrySuccess('callbacks', 'onError');
+	};
+
+	const post = async (spans: EndedSpan[]) => {
+		const controller = new AbortController();
+		let timer: ReturnType<typeof setTimeout> | undefined;
+		// A race as well, because an injected fetch may ignore the signal.
+		const late = new Promise<never>((_, reject) => {
+			timer = setTimeout(() => {
+				const error = new DOMException(
+					`No answer in ${timeoutMs} ms`,
+					'TimeoutError'
+				);
+				controller.abort(error);
+				reject(error);
+			}, timeoutMs);
+		});
+		const answer = async () => {
 			const response = await fetcher(options.endpoint, {
-				body: JSON.stringify(payload),
+				body: JSON.stringify(
+					buildBatchPayload(
+						spans,
+						options.serviceName,
+						options.serviceVersion,
+						options.resourceAttributes ?? {}
+					)
+				),
 				headers: {
 					'content-type': 'application/json',
 					...(options.headers ?? {})
 				},
-				method: 'POST'
+				method: 'POST',
+				signal: controller.signal
 			});
-			counters.batches += 1;
-			if (!response.ok) {
-				counters.batchErrors += 1;
-				onError(
-					new Error(
-						`OTLP endpoint returned ${response.status} ${response.statusText}`
-					),
-					batch.length
-				);
-			} else {
-				counters.exported += batch.length;
-			}
-		} catch (error) {
-			counters.batchErrors += 1;
-			onError(error, batch.length);
+
+			return {
+				rejected: response.ok ? await rejectedSpans(response) : 0,
+				response
+			};
+		};
+		try {
+			return await Promise.race([answer(), late]);
 		} finally {
-			inFlight = false;
-			// If more spans arrived while we were exporting, drain again.
-			if (queue.length > 0 && !closed) {
-				if (scheduled === undefined) {
-					scheduled = setTimeout(() => {
-						scheduled = undefined;
-						void exportBatch();
-					}, 0);
-				}
-			}
+			clearTimeout(timer);
 		}
 	};
 
+	/** A batch failed: keep it for later, or give it up. True when kept. */
+	const failed = (
+		batch: { attempts: number; spans: EndedSpan[] },
+		again: boolean,
+		early: boolean,
+		pauseMs = 0
+	) => {
+		counters.batchErrors += 1;
+		// A flush may ask before the pause is over; that isn't a fair attempt.
+		const attempts = batch.attempts + (early ? 0 : 1);
+		if (!again || attempts >= MAX_ATTEMPTS) {
+			recordSpans(0, batch.spans.length);
+
+			return false;
+		}
+		held = { attempts, spans: batch.spans };
+		const pause = Math.min(
+			Math.max(FIRST_RETRY_MS * 2 ** Math.max(0, attempts - 1), pauseMs),
+			LAST_RETRY_MS
+		);
+		resumeAt = Date.now() + pause;
+
+		return true;
+	};
+
+	/** Sends one batch. False when it has to be sent again later. */
+	const sendBatch = async (): Promise<boolean> => {
+		const batch = held ?? {
+			attempts: 0,
+			spans: queue.splice(0, maxBatchSize)
+		};
+		const early = held !== undefined && Date.now() < resumeAt;
+		held = undefined;
+		const size = batch.spans.length;
+		if (size === 0) return true;
+		const over = startTelemetryWait('export');
+		try {
+			const { rejected, response } = await post(batch.spans);
+			counters.batches += 1;
+			if (response.ok) {
+				resumeAt = 0;
+				const lost = Math.min(rejected, size);
+				counters.exported += size - lost;
+				recordSpans(size - lost, lost);
+				if (lost === 0) {
+					recordTelemetrySuccess('export', part);
+
+					return true;
+				}
+				// Sending it again would only repeat the ones that arrived.
+				recordTelemetryProblem('export', part, 'rejected');
+				report(new Error(`OTLP endpoint rejected ${lost} spans`), size);
+
+				return true;
+			}
+			const error = Object.assign(
+				new Error(
+					`OTLP endpoint returned ${response.status} ${response.statusText}`
+				),
+				{ status: response.status }
+			);
+			recordTelemetryFailure('export', part, error);
+			const kept = failed(
+				batch,
+				RETRYABLE.has(response.status),
+				early,
+				retryAfterMs(response)
+			);
+			report(error, size);
+
+			return !kept;
+		} catch (error) {
+			recordTelemetryFailure('export', part, error);
+			const kept = failed(batch, true, early);
+			report(error, size);
+
+			return !kept;
+		} finally {
+			over();
+		}
+	};
+
+	/* One export at a time; everyone who asks meanwhile waits for that one. */
+	const exportBatch = (): Promise<boolean> => {
+		running ??= sendBatch().finally(() => {
+			running = undefined;
+			count();
+			schedule(
+				held !== undefined
+					? Math.max(0, resumeAt - Date.now())
+					: queue.length >= maxBatchSize
+						? 0
+						: scheduledDelayMs
+			);
+		});
+		count();
+
+		return running;
+	};
+
 	const flush = async (): Promise<void> => {
+		if (running !== undefined) await running;
 		if (scheduled !== undefined) {
 			clearTimeout(scheduled);
 			scheduled = undefined;
 		}
-		// Drain everything currently in the queue. May need multiple
-		// passes if there are more than maxBatchSize spans.
-		while (queue.length > 0) {
-			// eslint-disable-next-line no-await-in-loop
-			await exportBatch();
+		// Only what is here now: a busy app would never let this end.
+		let left = waiting();
+		while (left > 0 && waiting() > 0) {
+			left -= held?.spans.length ?? Math.min(queue.length, maxBatchSize);
+			if (!(await exportBatch())) return;
 		}
 	};
 
@@ -454,6 +631,11 @@ export const createOtlpTracerProvider = (
 			scheduled = undefined;
 		}
 		await flush();
+		// Nothing will send these any more.
+		recordSpans(0, waiting());
+		queue.length = 0;
+		held = undefined;
+		count();
 	};
 
 	const buildSpan = (
@@ -484,7 +666,7 @@ export const createOtlpTracerProvider = (
 				if (!sampledForExport || ended) return self;
 				const event: SpanEventRecord = {
 					name: eventName,
-					time: time !== undefined ? BigInt(time) * 1_000_000n : hrClock()
+					time: time !== undefined ? nanoseconds(time) : hrClock()
 				};
 				if (attrs !== undefined) event.attributes = attrs;
 				events.push(event);
@@ -496,8 +678,7 @@ export const createOtlpTracerProvider = (
 				if (!sampledForExport) return;
 				const record: EndedSpan = {
 					attributes,
-					endTime:
-						endTime !== undefined ? BigInt(endTime) * 1_000_000n : hrClock(),
+					endTime: endTime !== undefined ? nanoseconds(endTime) : hrClock(),
 					events,
 					kind: spanOptions.kind ?? 0,
 					name: currentName,
@@ -506,7 +687,7 @@ export const createOtlpTracerProvider = (
 					spanId,
 					startTime:
 						spanOptions.startTime !== undefined
-							? BigInt(spanOptions.startTime) * 1_000_000n
+							? nanoseconds(spanOptions.startTime)
 							: startTime,
 					status,
 					traceId,
@@ -518,18 +699,17 @@ export const createOtlpTracerProvider = (
 			recordException: (exception, time) => {
 				if (!sampledForExport || ended) return;
 				const message =
-					exception instanceof Error
-						? exception.message
-						: String(exception);
+					exception instanceof Error ? exception.message : String(exception);
 				const exAttrs: Attributes = { 'exception.message': message };
 				if (exception instanceof Error) {
 					if (exception.name) exAttrs['exception.type'] = exception.name;
-					if (exception.stack) exAttrs['exception.stacktrace'] = exception.stack;
+					if (exception.stack)
+						exAttrs['exception.stacktrace'] = exception.stack;
 				}
 				const event: SpanEventRecord = {
 					attributes: exAttrs,
 					name: 'exception',
-					time: time !== undefined ? BigInt(time) * 1_000_000n : hrClock()
+					time: time !== undefined ? nanoseconds(time) : hrClock()
 				};
 				events.push(event);
 			},
@@ -558,48 +738,44 @@ export const createOtlpTracerProvider = (
 		return self;
 	};
 
-	const buildTracer = (
-		scopeName: string,
-		scopeVersion?: string
-	): Tracer => ({
-		startActiveSpan: <T>(
-			name: string,
-			optionsOrFn: SpanOptions | ((span: Span) => T),
-			maybeFn?: (span: Span) => T
-		): T => {
-			const fn = typeof optionsOrFn === 'function' ? optionsOrFn : maybeFn!;
-			const opts =
-				typeof optionsOrFn === 'function' ? {} : optionsOrFn;
-			const span = tracer.startSpan(name, opts);
-			return fn(span);
-		},
-		startSpan: (name, spanOptions = {}) => {
-			const sampled = isSampled(sampleRatio);
-			if (sampled) counters.sampled += 1;
-			else counters.notSampled += 1;
-			const traceId = idGen.generateTraceId();
-			const spanId = idGen.generateSpanId();
-			return buildSpan(
-				scopeName,
-				scopeVersion,
-				name,
-				spanOptions,
-				traceId,
-				spanId,
-				undefined,
-				sampled
-			);
-		}
-	}) as Tracer;
+	const buildTracer = (scopeName: string, scopeVersion?: string): Tracer => {
+		const tracer = {
+			startActiveSpan: <T>(
+				name: string,
+				optionsOrFn: SpanOptions | ((span: Span) => T),
+				maybeFn?: (span: Span) => T
+			): T => {
+				const fn = typeof optionsOrFn === 'function' ? optionsOrFn : maybeFn!;
+				const opts = typeof optionsOrFn === 'function' ? {} : optionsOrFn;
+				const span = tracer.startSpan(name, opts);
+				return fn(span);
+			},
+			startSpan: (name, spanOptions = {}) => {
+				const sampled = isSampled(sampleRatio);
+				if (sampled) counters.sampled += 1;
+				else counters.notSampled += 1;
+				const traceId = idGen.generateTraceId();
+				const spanId = idGen.generateSpanId();
+				return buildSpan(
+					scopeName,
+					scopeVersion,
+					name,
+					spanOptions,
+					traceId,
+					spanId,
+					undefined,
+					sampled
+				);
+			}
+		} as Tracer;
 
-	let tracer: Tracer;
+		return tracer;
+	};
 
-	void clock;
 	return {
 		flush,
 		getTracer: (name, version) => {
-			tracer = buildTracer(name, version);
-			return tracer;
+			return buildTracer(name, version);
 		},
 		metrics: () => ({ ...counters }),
 		shutdown

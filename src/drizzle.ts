@@ -22,6 +22,11 @@ import type {
   TraceSeriesFilter,
   TraceSummary,
 } from "./store";
+import {
+  recordTelemetryFailure,
+  recordTelemetrySuccess,
+  startTelemetryWait,
+} from "./healthLog";
 
 /*
  * JSON goes to the database as text and is cast to jsonb there. Handing the
@@ -219,175 +224,215 @@ const traceHavingFor = (filter: TraceFilter): Array<SQL | undefined> => [
 const percentileDuration = (fraction: number) =>
   sql<bigint>`coalesce(percentile_cont(${fraction}) within group (order by ${telemetrySpans.durationNano}), 0)::bigint`;
 
+const watched =
+  <Input extends unknown[], Output>(
+    series: "cleanup" | "reading",
+    run: (...input: Input) => Promise<Output>,
+  ) =>
+  async (...input: Input): Promise<Output> => {
+    const over = startTelemetryWait(series);
+    try {
+      const output = await run(...input);
+      recordTelemetrySuccess(series, "spans");
+
+      return output;
+    } catch (error) {
+      recordTelemetryFailure(series, "spans", error);
+      throw error;
+    } finally {
+      over();
+    }
+  };
+
 export const createDrizzleTraceStore = <DB extends AnyPgDatabase>({
   db,
-}: CreateDrizzleTraceStoreOptions<DB>): TraceAnalyticsStore => ({
-  getTrace: async (traceId) => {
-    const rows = await db
-      .select()
-      .from(telemetrySpans)
-      .where(eq(telemetrySpans.traceId, traceId.toLowerCase()))
-      .orderBy(
-        asc(telemetrySpans.startedAtUnixNano),
-        asc(telemetrySpans.spanId),
+}: CreateDrizzleTraceStoreOptions<DB>): TraceAnalyticsStore => {
+  const store: TraceAnalyticsStore = {
+    getTrace: async (traceId) => {
+      const rows = await db
+        .select()
+        .from(telemetrySpans)
+        .where(eq(telemetrySpans.traceId, traceId.toLowerCase()))
+        .orderBy(
+          asc(telemetrySpans.startedAtUnixNano),
+          asc(telemetrySpans.spanId),
+        );
+      return rows.map(storedSpanFrom);
+    },
+    listTraces: async (filter = {}) => {
+      const rows = await db
+        .select({
+          durationNano: sql<bigint>`max(${telemetrySpans.endedAtUnixNano}) - min(${telemetrySpans.startedAtUnixNano})`,
+          endedAtUnixNano: sql<bigint>`max(${telemetrySpans.endedAtUnixNano})`,
+          errorSpanCount: sql<number>`count(*) filter (where ${telemetrySpans.statusCode} = 2)::integer`,
+          rootName: sql<string>`coalesce(max(${telemetrySpans.name}) filter (where ${telemetrySpans.parentSpanId} is null), min(${telemetrySpans.name}))`,
+          serviceNames: sql<
+            string[]
+          >`array_agg(distinct ${telemetrySpans.serviceName} order by ${telemetrySpans.serviceName})`,
+          spanCount: sql<number>`count(*)::integer`,
+          startedAtUnixNano: sql<bigint>`min(${telemetrySpans.startedAtUnixNano})`,
+          traceId: telemetrySpans.traceId,
+        })
+        .from(telemetrySpans)
+        .where(and(...conditionsFor(filter)))
+        .groupBy(telemetrySpans.traceId)
+        .having(and(...traceHavingFor(filter)))
+        .orderBy(desc(sql`min(${telemetrySpans.startedAtUnixNano})`))
+        .limit(Math.max(1, Math.min(filter.limit ?? 100, 1_000)));
+      return rows.map(
+        (row): TraceSummary => ({
+          durationNano: row.durationNano.toString(),
+          endedAtUnixNano: row.endedAtUnixNano.toString(),
+          errorSpanCount: row.errorSpanCount,
+          rootName: row.rootName,
+          serviceNames: row.serviceNames,
+          spanCount: row.spanCount,
+          startedAtUnixNano: row.startedAtUnixNano.toString(),
+          traceId: row.traceId,
+        }),
       );
-    return rows.map(storedSpanFrom);
-  },
-  listTraces: async (filter = {}) => {
-    const rows = await db
-      .select({
-        durationNano: sql<bigint>`max(${telemetrySpans.endedAtUnixNano}) - min(${telemetrySpans.startedAtUnixNano})`,
-        endedAtUnixNano: sql<bigint>`max(${telemetrySpans.endedAtUnixNano})`,
-        errorSpanCount: sql<number>`count(*) filter (where ${telemetrySpans.statusCode} = 2)::integer`,
-        rootName: sql<string>`coalesce(max(${telemetrySpans.name}) filter (where ${telemetrySpans.parentSpanId} is null), min(${telemetrySpans.name}))`,
-        serviceNames: sql<
-          string[]
-        >`array_agg(distinct ${telemetrySpans.serviceName} order by ${telemetrySpans.serviceName})`,
-        spanCount: sql<number>`count(*)::integer`,
-        startedAtUnixNano: sql<bigint>`min(${telemetrySpans.startedAtUnixNano})`,
-        traceId: telemetrySpans.traceId,
-      })
-      .from(telemetrySpans)
-      .where(and(...conditionsFor(filter)))
-      .groupBy(telemetrySpans.traceId)
-      .having(and(...traceHavingFor(filter)))
-      .orderBy(desc(sql`min(${telemetrySpans.startedAtUnixNano})`))
-      .limit(Math.max(1, Math.min(filter.limit ?? 100, 1_000)));
-    return rows.map(
-      (row): TraceSummary => ({
-        durationNano: row.durationNano.toString(),
-        endedAtUnixNano: row.endedAtUnixNano.toString(),
-        errorSpanCount: row.errorSpanCount,
-        rootName: row.rootName,
-        serviceNames: row.serviceNames,
-        spanCount: row.spanCount,
-        startedAtUnixNano: row.startedAtUnixNano.toString(),
-        traceId: row.traceId,
-      }),
-    );
-  },
-  getServiceMap: async (filter = {}) => {
-    const parent = alias(telemetrySpans, "parent_spans");
-    const rows = await db
-      .select({
-        errorSpanCount: sql<number>`count(*) filter (where ${telemetrySpans.statusCode} = 2)::integer`,
-        sourceServiceName: parent.serviceName,
-        spanCount: sql<number>`count(*)::integer`,
-        targetServiceName: telemetrySpans.serviceName,
-        traceCount: sql<number>`count(distinct ${telemetrySpans.traceId})::integer`,
-      })
-      .from(telemetrySpans)
-      .innerJoin(
-        parent,
-        and(
-          eq(parent.traceId, telemetrySpans.traceId),
-          eq(parent.spanId, telemetrySpans.parentSpanId),
-        ),
-      )
-      .where(
-        and(
-          ...analyticsConditionsFor(filter),
-          ne(parent.serviceName, telemetrySpans.serviceName),
-        ),
-      )
-      .groupBy(parent.serviceName, telemetrySpans.serviceName)
-      .orderBy(desc(sql`count(*)`));
-    return rows;
-  },
-  getStats: async (filter = {}) => {
-    const [row] = await db
-      .select({
-        errorSpanCount: sql<number>`count(*) filter (where ${telemetrySpans.statusCode} = 2)::integer`,
-        newestStartedAtUnixNano: sql<
-          bigint | null
-        >`max(${telemetrySpans.startedAtUnixNano})`,
-        oldestStartedAtUnixNano: sql<
-          bigint | null
-        >`min(${telemetrySpans.startedAtUnixNano})`,
-        serviceCount: sql<number>`count(distinct ${telemetrySpans.serviceName})::integer`,
-        spanCount: sql<number>`count(*)::integer`,
-        traceCount: sql<number>`count(distinct ${telemetrySpans.traceId})::integer`,
-      })
-      .from(telemetrySpans)
-      .where(and(...analyticsConditionsFor(filter)));
-    if (!row)
+    },
+    getServiceMap: async (filter = {}) => {
+      const parent = alias(telemetrySpans, "parent_spans");
+      const rows = await db
+        .select({
+          errorSpanCount: sql<number>`count(*) filter (where ${telemetrySpans.statusCode} = 2)::integer`,
+          sourceServiceName: parent.serviceName,
+          spanCount: sql<number>`count(*)::integer`,
+          targetServiceName: telemetrySpans.serviceName,
+          traceCount: sql<number>`count(distinct ${telemetrySpans.traceId})::integer`,
+        })
+        .from(telemetrySpans)
+        .innerJoin(
+          parent,
+          and(
+            eq(parent.traceId, telemetrySpans.traceId),
+            eq(parent.spanId, telemetrySpans.parentSpanId),
+          ),
+        )
+        .where(
+          and(
+            ...analyticsConditionsFor(filter),
+            ne(parent.serviceName, telemetrySpans.serviceName),
+          ),
+        )
+        .groupBy(parent.serviceName, telemetrySpans.serviceName)
+        .orderBy(desc(sql`count(*)`));
+      return rows;
+    },
+    getStats: async (filter = {}) => {
+      const [row] = await db
+        .select({
+          errorSpanCount: sql<number>`count(*) filter (where ${telemetrySpans.statusCode} = 2)::integer`,
+          newestStartedAtUnixNano: sql<
+            bigint | null
+          >`max(${telemetrySpans.startedAtUnixNano})`,
+          oldestStartedAtUnixNano: sql<
+            bigint | null
+          >`min(${telemetrySpans.startedAtUnixNano})`,
+          serviceCount: sql<number>`count(distinct ${telemetrySpans.serviceName})::integer`,
+          spanCount: sql<number>`count(*)::integer`,
+          traceCount: sql<number>`count(distinct ${telemetrySpans.traceId})::integer`,
+        })
+        .from(telemetrySpans)
+        .where(and(...analyticsConditionsFor(filter)));
+      if (!row)
+        return {
+          errorSpanCount: 0,
+          serviceCount: 0,
+          spanCount: 0,
+          traceCount: 0,
+        };
       return {
-        errorSpanCount: 0,
-        serviceCount: 0,
-        spanCount: 0,
-        traceCount: 0,
+        errorSpanCount: row.errorSpanCount,
+        ...(row.newestStartedAtUnixNano === null
+          ? {}
+          : {
+              newestStartedAtUnixNano: row.newestStartedAtUnixNano.toString(),
+            }),
+        ...(row.oldestStartedAtUnixNano === null
+          ? {}
+          : {
+              oldestStartedAtUnixNano: row.oldestStartedAtUnixNano.toString(),
+            }),
+        serviceCount: row.serviceCount,
+        spanCount: row.spanCount,
+        traceCount: row.traceCount,
       };
-    return {
-      errorSpanCount: row.errorSpanCount,
-      ...(row.newestStartedAtUnixNano === null
-        ? {}
-        : { newestStartedAtUnixNano: row.newestStartedAtUnixNano.toString() }),
-      ...(row.oldestStartedAtUnixNano === null
-        ? {}
-        : { oldestStartedAtUnixNano: row.oldestStartedAtUnixNano.toString() }),
-      serviceCount: row.serviceCount,
-      spanCount: row.spanCount,
-      traceCount: row.traceCount,
-    };
-  },
-  getTraceSeries: async (filter: TraceSeriesFilter = {}) => {
-    const bucketNano =
-      BigInt(Math.max(1, Math.floor(filter.bucketSeconds ?? 60))) *
-      1_000_000_000n;
-    const bucketLiteral = sql.raw(bucketNano.toString());
-    const bucketStartedAtUnixNano = sql<bigint>`(floor(${telemetrySpans.startedAtUnixNano}::numeric / ${bucketLiteral}::numeric) * ${bucketLiteral}::numeric)::bigint`;
-    const rows = await db
-      .select({
-        bucketStartedAtUnixNano,
-        errorSpanCount: sql<number>`count(*) filter (where ${telemetrySpans.statusCode} = 2)::integer`,
-        p50DurationNano: percentileDuration(0.5),
-        p95DurationNano: percentileDuration(0.95),
-        spanCount: sql<number>`count(*)::integer`,
-        traceCount: sql<number>`count(distinct ${telemetrySpans.traceId})::integer`,
-      })
-      .from(telemetrySpans)
-      .where(and(...analyticsConditionsFor(filter)))
-      .groupBy(bucketStartedAtUnixNano)
-      .orderBy(asc(bucketStartedAtUnixNano));
-    return rows.map((row) => ({
-      ...row,
-      bucketStartedAtUnixNano: row.bucketStartedAtUnixNano.toString(),
-      p50DurationNano: row.p50DurationNano.toString(),
-      p95DurationNano: row.p95DurationNano.toString(),
-    }));
-  },
-  listServices: async (filter = {}) => {
-    const rows = await db
-      .select({
-        errorSpanCount: sql<number>`count(*) filter (where ${telemetrySpans.statusCode} = 2)::integer`,
-        p95DurationNano: percentileDuration(0.95),
-        serviceName: telemetrySpans.serviceName,
-        spanCount: sql<number>`count(*)::integer`,
-        traceCount: sql<number>`count(distinct ${telemetrySpans.traceId})::integer`,
-      })
-      .from(telemetrySpans)
-      .where(and(...analyticsConditionsFor(filter)))
-      .groupBy(telemetrySpans.serviceName)
-      .orderBy(desc(sql`count(*)`));
-    return rows.map((row) => ({
-      ...row,
-      p95DurationNano: row.p95DurationNano.toString(),
-    }));
-  },
-  prune: async (beforeUnixNano) => {
-    const deleted = await db
-      .delete(telemetrySpans)
-      .where(lte(telemetrySpans.startedAtUnixNano, BigInt(beforeUnixNano) - 1n))
-      .returning({ spanId: telemetrySpans.spanId });
-    return deleted.length;
-  },
-  write: async (spans) => {
-    if (spans.length === 0) return;
-    await db
-      .insert(telemetrySpans)
-      .values(spans.map(insertValue))
-      .onConflictDoNothing({
-        target: [telemetrySpans.traceId, telemetrySpans.spanId],
-      });
-  },
-});
+    },
+    getTraceSeries: async (filter: TraceSeriesFilter = {}) => {
+      const bucketNano =
+        BigInt(Math.max(1, Math.floor(filter.bucketSeconds ?? 60))) *
+        1_000_000_000n;
+      const bucketLiteral = sql.raw(bucketNano.toString());
+      const bucketStartedAtUnixNano = sql<bigint>`(floor(${telemetrySpans.startedAtUnixNano}::numeric / ${bucketLiteral}::numeric) * ${bucketLiteral}::numeric)::bigint`;
+      const rows = await db
+        .select({
+          bucketStartedAtUnixNano,
+          errorSpanCount: sql<number>`count(*) filter (where ${telemetrySpans.statusCode} = 2)::integer`,
+          p50DurationNano: percentileDuration(0.5),
+          p95DurationNano: percentileDuration(0.95),
+          spanCount: sql<number>`count(*)::integer`,
+          traceCount: sql<number>`count(distinct ${telemetrySpans.traceId})::integer`,
+        })
+        .from(telemetrySpans)
+        .where(and(...analyticsConditionsFor(filter)))
+        .groupBy(bucketStartedAtUnixNano)
+        .orderBy(asc(bucketStartedAtUnixNano));
+      return rows.map((row) => ({
+        ...row,
+        bucketStartedAtUnixNano: row.bucketStartedAtUnixNano.toString(),
+        p50DurationNano: row.p50DurationNano.toString(),
+        p95DurationNano: row.p95DurationNano.toString(),
+      }));
+    },
+    listServices: async (filter = {}) => {
+      const rows = await db
+        .select({
+          errorSpanCount: sql<number>`count(*) filter (where ${telemetrySpans.statusCode} = 2)::integer`,
+          p95DurationNano: percentileDuration(0.95),
+          serviceName: telemetrySpans.serviceName,
+          spanCount: sql<number>`count(*)::integer`,
+          traceCount: sql<number>`count(distinct ${telemetrySpans.traceId})::integer`,
+        })
+        .from(telemetrySpans)
+        .where(and(...analyticsConditionsFor(filter)))
+        .groupBy(telemetrySpans.serviceName)
+        .orderBy(desc(sql`count(*)`));
+      return rows.map((row) => ({
+        ...row,
+        p95DurationNano: row.p95DurationNano.toString(),
+      }));
+    },
+    prune: async (beforeUnixNano) => {
+      const deleted = await db
+        .delete(telemetrySpans)
+        .where(
+          lte(telemetrySpans.startedAtUnixNano, BigInt(beforeUnixNano) - 1n),
+        )
+        .returning({ spanId: telemetrySpans.spanId });
+      return deleted.length;
+    },
+    write: async (spans) => {
+      if (spans.length === 0) return;
+      await db
+        .insert(telemetrySpans)
+        .values(spans.map(insertValue))
+        .onConflictDoNothing({
+          target: [telemetrySpans.traceId, telemetrySpans.spanId],
+        });
+    },
+  };
+
+  // Writes are watched by the exporter, whichever store it writes to.
+  return {
+    getServiceMap: watched("reading", store.getServiceMap),
+    getStats: watched("reading", store.getStats),
+    getTrace: watched("reading", store.getTrace),
+    getTraceSeries: watched("reading", store.getTraceSeries),
+    listServices: watched("reading", store.listServices),
+    listTraces: watched("reading", store.listTraces),
+    prune: watched("cleanup", store.prune),
+    write: store.write,
+  };
+};
