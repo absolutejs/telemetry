@@ -4,6 +4,7 @@ import {
   type Attributes,
   type Tracer,
 } from "./index";
+import { recordTelemetryFailure, recordTelemetrySuccess } from "./healthLog";
 
 export type AgentTelemetryRun = {
   id: string;
@@ -79,6 +80,24 @@ export const agentRunAttributes = (
   [ABS_ATTRS.agentBudgetWallTimeMs]: run.usage.wallTimeMs,
 });
 
+/* A span without the app's extras beats failing the agent's run. */
+const addedAttributes = (
+  event: AgentTelemetryEvent,
+  options: AgentTelemetryOptions,
+): Attributes | undefined => {
+  if (!options.additionalAttributes) return undefined;
+  try {
+    const added = options.additionalAttributes(event);
+    recordTelemetrySuccess("callbacks", "additionalAttributes");
+
+    return added;
+  } catch (error) {
+    recordTelemetryFailure("callbacks", "additionalAttributes", error);
+
+    return undefined;
+  }
+};
+
 export const agentEventAttributes = (
   event: AgentTelemetryEvent,
   options: AgentTelemetryOptions = {},
@@ -92,7 +111,7 @@ export const agentEventAttributes = (
         [ABS_ATTRS.agentEffectName]: event.step.name,
       }
     : {}),
-  ...options.additionalAttributes?.(event),
+  ...addedAttributes(event, options),
 });
 
 /**

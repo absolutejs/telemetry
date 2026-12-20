@@ -231,7 +231,7 @@ describe('events + status + exceptions', () => {
 				scopeSpans: Array<{
 					spans: Array<{
 						events: Array<{ name: string; attributes: Array<{ key: string }> }>;
-						status: { code: string; message?: string };
+						status: { code: number; message?: string };
 					}>;
 				}>;
 			}>;
@@ -244,7 +244,7 @@ describe('events + status + exceptions', () => {
 		const keys = exception?.attributes.map((a) => a.key) ?? [];
 		expect(keys).toContain('exception.message');
 		expect(keys).toContain('exception.type');
-		expect(exported.status.code).toBe('STATUS_CODE_ERROR');
+		expect(exported.status.code).toBe(2);
 		expect(exported.status.message).toBe('boom');
 	});
 });
