@@ -1,0 +1,33 @@
+{
+  "algorithm": "Ed25519",
+  "trust": "Ephemeral signing key, local build only",
+  "publicKey": "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEArGOotYgtOreOzOl8wDGmewRp8bMpZEKATJvH2/YQ8g8=\n-----END PUBLIC KEY-----\n",
+  "signed": {
+    "commit": "5cd8f16a9e4e421db88187853c67f8a67d5ec239",
+    "tree": "a0107df06def85d93767b4afe5943a78bb7f4c99",
+    "repository": "https://github.com/absolutejs/telemetry.git",
+    "scope": "Local checks and signed package. CI builds independently.",
+    "platform": "linux",
+    "architecture": "x64",
+    "proof": {
+      "bun": "1.4.2",
+      "command": [
+        "bash",
+        "-c",
+        "export name=telemetry; set -e; bun install --frozen-lockfile; bun run check:package; bun pm pack --quiet --ignore-scripts --filename \"$W/$name.tgz\"; sha256sum \"$W/$name.tgz\""
+      ],
+      "contractVersion": 1,
+      "createdAt": "2026-12-21T11:03:47.057Z",
+      "sourceTree": "a0107df06def85d93767b4afe5943a78bb7f4c99",
+      "attestation": {
+        "algorithm": "ed25519",
+        "keyId": "24647ed3945063224fb4d042d7e3480928b994cc733cfdc492ddc59246ff05a4",
+        "signature": "28Zc9yM05cEvy2GHNbcI1IBFwXLT990S0KJ4aTuMSmY1LhOM6/Q5r7HgBZ7peWocbozqFP/6+6wEg1VSYMD/BQ=="
+      }
+    },
+    "artifact": "telemetry.tgz",
+    "artifactSha256": "47dd07ded8e510c1e9fbf9a286021631e7cf4712cebefb08a818d818350cfcd8",
+    "logSha256": "9ee0d48e429371b2c35ed494e5a910fa49fc598fa7db4a9fbea7f0be23f076cd"
+  },
+  "signatureOfCompactJson": "6ClhqIv70jo3LZ0W4TNKO1MsTLdDIaQq7ePrZD1hVurisi/6OtHhtB7LE/LvBjY9YvWYl7PwMGa6gwf0VtDtCA=="
+}
