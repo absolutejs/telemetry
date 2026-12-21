@@ -268,3 +268,28 @@ per process: each instance reports what it saw itself.
 
 [Apache 2.0](./LICENSE). Tier B substrate-adjacent under the
 AbsoluteJS licensing policy.
+
+## Migration to 0.5
+
+For the standalone OTLP JSON exporter, configure an HTTPS endpoint without
+userinfo or fragments. Local tests may use HTTP on localhost, 127.0.0.1 or
+[::1]. Redirects are refused. Custom fetch implementations must honor manual
+redirect mode and cancellation. The per-attempt timeout covers the response
+body, capped at 64 KiB. Empty successful replies and JSON objects are accepted.
+Malformed acknowledgements count as failed without automatic replay. A lost
+response or timeout can still cause duplicate delivery on retry. The queue
+budget now includes in-flight spans. Use positive integer timer, queue and batch
+settings up to 2147483647, and a sample ratio from zero through one.
+
+The HTTP exporter shares the store's attribute filters. It omits exception
+messages, stacks and status text. Use attributeFilter and redact for domain
+data. Keep secrets out of names, labels and arbitrary fields. Error hooks
+receive a generic failure or status and batch size. Never rely on a credential
+filter alone. Regenerate all-zero IDs before projecting historical records.
+
+Pass `{ parent: span.spanContext() }` to startSpan for explicit parentage.
+A child inherits the trace ID and sampled bit. Use `root: true` to start over.
+Only pass trusted contexts. The standalone provider does not read inbound
+headers, make links into parents or track ambient async state. Use the full
+OpenTelemetry SDK for automatic propagation. Existing core consumers on
+0.4 can upgrade independently.

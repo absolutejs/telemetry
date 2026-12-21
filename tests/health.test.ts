@@ -61,7 +61,7 @@ const collector = (extra: Partial<OtlpExporterOptions> = {}) => {
     sent: [],
   };
   const provider = createOtlpTracerProvider({
-    endpoint: "http://collector.secret/v1/traces",
+    endpoint: "https://collector.secret/v1/traces",
     fetch: (async (_: unknown, init?: RequestInit) => {
       state.sent.push(JSON.parse(String(init?.body)));
 
@@ -390,12 +390,17 @@ describe("storing spans", () => {
     expect(projectStoredSpan(readable(undefined, "a\0b")).name).toBe("ab");
   });
 
+  test("rejects zero span identifiers", () => {
+    expect(() => projectStoredSpan(readable("0".repeat(16)))).toThrow(
+      "invalid",
+    );
+  });
   test("a full memory store replaces a whole batch quickly", async () => {
     const store = createMemoryTraceStore({ maxSpans: 5_000 });
     const batch = (from: number, size: number) =>
       Array.from({ length: size }, (_, index) =>
         projectStoredSpan({
-          ...readable((from + index).toString(16).padStart(16, "0")),
+          ...readable((from + index + 1).toString(16).padStart(16, "0")),
           startTime: [1_800_000_000, from + index],
         }),
       );

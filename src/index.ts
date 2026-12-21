@@ -118,6 +118,8 @@ export type Attributes = {
 
 /** Span options accepted by `startActiveSpan`. */
 export type SpanOptions = {
+	/** Explicit parent for the standalone OTLP exporter. root overrides it. */
+	parent?: SpanContext;
 	kind?: SpanKind;
 	attributes?: Attributes;
 	links?: Array<{ context: SpanContext; attributes?: Attributes }>;

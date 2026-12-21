@@ -18,7 +18,7 @@
  *
  *   - Async context propagation across `await` boundaries. Each call
  *     to `tracer.startSpan(name)` creates a fresh root unless the
- *     caller threads the parent explicitly (`options.links` or by
+ *     caller threads the parent explicitly (by
  *     calling `span.spanContext()` on a parent and using it).
  *   - W3C `traceparent` parsing on inbound HTTP requests.
  *   - OTLP/Protobuf encoding (use the official SDK for that).
@@ -28,6 +28,14 @@
  * is small (~10 KB), and the install footprint is zero peer deps.
  */
 
+import {
+	attributesFrom,
+	bounded,
+	MAX_EVENT_COUNT,
+	MAX_NAME_LENGTH,
+	validSpanId,
+	validTraceId
+} from './projection';
 import type {
 	Attributes,
 	AttributeValue,
@@ -59,6 +67,10 @@ export type OtlpExporterOptions = {
 	 * `https://otel.honeycomb.io/v1/traces` for Honeycomb, etc.
 	 */
 	endpoint: string;
+	/** Additional allowlist, applied after mandatory credential and body filters. */
+	attributeFilter?: (key: string) => boolean;
+	/** Apply application-specific redaction to exported text. */
+	redact?: (value: string) => string;
 	/** Required — appears on every exported span as `service.name`. */
 	serviceName: string;
 	/** Optional `service.version` resource attribute. */
@@ -374,23 +386,53 @@ const retryAfterMs = (response: Response): number => {
 };
 
 /** A collector can answer 200 and still refuse some of the spans. */
-const rejectedSpans = async (response: Response): Promise<number> => {
+class InvalidAnswer extends Error {}
+const rejectedSpans = async (
+	response: Response,
+	signal: AbortSignal
+): Promise<number> => {
+	if (!response.body) return 0;
+	const reader = response.body.getReader();
+	const cancel = () => {
+		void reader.cancel().catch(() => {});
+	};
+	signal.addEventListener('abort', cancel, { once: true });
 	try {
-		const body: unknown = JSON.parse(await response.text());
-		const partial =
-			body instanceof Object ? Reflect.get(body, 'partialSuccess') : undefined;
-		const rejected =
-			partial instanceof Object
-				? Number(Reflect.get(partial, 'rejectedSpans'))
-				: 0;
-
-		return Number.isInteger(rejected) && rejected > 0 ? rejected : 0;
+		const decoder = new TextDecoder('utf-8', { fatal: true });
+		let size = 0,
+			text = '';
+		while (true) {
+			const item = await reader.read();
+			if (item.done) break;
+			size += item.value.byteLength;
+			if (size > 65536) throw new InvalidAnswer();
+			text += decoder.decode(item.value, { stream: true });
+		}
+		text += decoder.decode();
+		if (!text.trim()) return 0;
+		const body = JSON.parse(text);
+		if (!body || typeof body !== 'object' || Array.isArray(body))
+			throw new InvalidAnswer();
+		const partial = body.partialSuccess;
+		if (partial === undefined) return 0;
+		if (!partial || typeof partial !== 'object' || Array.isArray(partial))
+			throw new InvalidAnswer();
+		const n = partial.rejectedSpans === undefined ? 0 : partial.rejectedSpans;
+		if (
+			(typeof n !== 'string' && typeof n !== 'number') ||
+			!/^\d+$/.test(String(n)) ||
+			!Number.isSafeInteger(Number(n))
+		)
+			throw new InvalidAnswer();
+		return Number(n);
 	} catch {
-		// An empty or protobuf body says nothing was refused.
-		return 0;
+		cancel();
+		throw new InvalidAnswer();
+	} finally {
+		signal.removeEventListener('abort', cancel);
+		reader.releaseLock();
 	}
 };
-
 export const createOtlpTracerProvider = (
 	options: OtlpExporterOptions
 ): OtlpTracerProvider => {
@@ -408,6 +450,66 @@ export const createOtlpTracerProvider = (
 
 	const timeoutMs = options.timeoutMs ?? 10_000;
 	const part = options.serviceName;
+	if (
+		typeof part !== 'string' ||
+		!part.trim() ||
+		typeof sampleRatio !== 'number' ||
+		!(sampleRatio >= 0 && sampleRatio <= 1) ||
+		![timeoutMs, scheduledDelayMs, maxQueueSize, maxBatchSize].every(
+			(n) => Number.isSafeInteger(n) && n > 0 && n <= 2147483647
+		) ||
+		typeof fetcher !== 'function' ||
+		typeof onError !== 'function'
+	)
+		throw new RangeError('Invalid OTLP exporter settings');
+	let activeSize = 0;
+	const raw = options.endpoint;
+	let url: URL;
+	try {
+		url = new URL(raw);
+	} catch {
+		throw new Error('Invalid OTLP endpoint');
+	}
+	if (
+		typeof raw !== 'string' ||
+		!/^https?:\/\//i.test(raw) ||
+		/[\s\\#]/.test(raw) ||
+		url.username ||
+		url.password ||
+		!(
+			url.protocol === 'https:' ||
+			(url.protocol === 'http:' &&
+				['localhost', '127.0.0.1', '[::1]'].includes(url.hostname))
+		)
+	)
+		throw new Error('Invalid OTLP endpoint');
+	const endpoint = url.href;
+	const headers = new Headers(options.headers);
+	for (const h of ['host', 'content-length', 'transfer-encoding', 'connection'])
+		if (headers.has(h)) throw new Error('Invalid OTLP headers');
+	headers.set('content-type', 'application/json');
+	const {
+		serviceVersion,
+		attributeFilter = () => true,
+		redact = (value: string) => value
+	} = options;
+	if (typeof attributeFilter !== 'function' || typeof redact !== 'function')
+		throw new Error('Invalid OTLP projection');
+	const clean = (a: Record<string, unknown>) =>
+		attributesFrom(
+			a,
+			redact,
+			(key) =>
+				!/^exception\.(message|stacktrace)$/i.test(key) && attributeFilter(key)
+		) as Attributes;
+	const label = (x: string) => bounded(redact(x), MAX_NAME_LENGTH);
+	const resource = clean(options.resourceAttributes ?? {}) as Record<
+		string,
+		string
+	>;
+	delete resource['service.name'];
+	delete resource['service.version'];
+
 	const queue: EndedSpan[] = [];
 	/* A batch the collector couldn't take yet. */
 	let held: { attempts: number; spans: EndedSpan[] } | undefined;
@@ -428,11 +530,11 @@ export const createOtlpTracerProvider = (
 
 	const waiting = () => queue.length + (held?.spans.length ?? 0);
 	const count = () => {
-		counters.queued = waiting();
+		counters.queued = waiting() + activeSize;
 	};
 
 	const schedule = (delay: number): void => {
-		if (closed || scheduled !== undefined || waiting() === 0) return;
+		if (closed || running || scheduled !== undefined || waiting() === 0) return;
 		scheduled = setTimeout(() => {
 			scheduled = undefined;
 			void exportBatch();
@@ -444,7 +546,7 @@ export const createOtlpTracerProvider = (
 			recordSpans(0, 1);
 			return;
 		}
-		if (waiting() >= maxQueueSize) {
+		if (waiting() + activeSize >= maxQueueSize) {
 			counters.droppedDueToQueueLimit += 1;
 			recordSpans(0, 1);
 			return;
@@ -458,7 +560,14 @@ export const createOtlpTracerProvider = (
 
 	const report = (error: unknown, size: number): void => {
 		try {
-			onError(error, size);
+			const notified = onError(error, size);
+			if (notified !== undefined) {
+				void Promise.resolve(notified).then(
+					() => recordTelemetrySuccess('callbacks', 'onError'),
+					() => recordTelemetryProblem('callbacks', 'onError', 'rejected')
+				);
+				return;
+			}
 		} catch (hookError) {
 			recordTelemetryFailure('callbacks', 'onError', hookError);
 			return;
@@ -481,25 +590,25 @@ export const createOtlpTracerProvider = (
 			}, timeoutMs);
 		});
 		const answer = async () => {
-			const response = await fetcher(options.endpoint, {
+			const response = await fetcher(endpoint, {
 				body: JSON.stringify(
-					buildBatchPayload(
-						spans,
-						options.serviceName,
-						options.serviceVersion,
-						options.resourceAttributes ?? {}
-					)
+					buildBatchPayload(spans, part, serviceVersion, resource)
 				),
-				headers: {
-					'content-type': 'application/json',
-					...(options.headers ?? {})
-				},
+				headers: new Headers(headers),
+				redirect: 'manual',
+				credentials: 'omit',
 				method: 'POST',
 				signal: controller.signal
 			});
 
+			if (controller.signal.aborted || response.redirected || !response.ok)
+				void response.body?.cancel().catch(() => {});
+			if (controller.signal.aborted || response.redirected)
+				throw new InvalidAnswer();
 			return {
-				rejected: response.ok ? await rejectedSpans(response) : 0,
+				rejected: response.ok
+					? await rejectedSpans(response, controller.signal)
+					: 0,
 				response
 			};
 		};
@@ -545,6 +654,7 @@ export const createOtlpTracerProvider = (
 		held = undefined;
 		const size = batch.spans.length;
 		if (size === 0) return true;
+		activeSize = size;
 		const over = startTelemetryWait('export');
 		try {
 			const { rejected, response } = await post(batch.spans);
@@ -566,12 +676,11 @@ export const createOtlpTracerProvider = (
 				return true;
 			}
 			const error = Object.assign(
-				new Error(
-					`OTLP endpoint returned ${response.status} ${response.statusText}`
-				),
+				new Error(`OTLP endpoint returned ${response.status}`),
 				{ status: response.status }
 			);
 			recordTelemetryFailure('export', part, error);
+			activeSize = 0;
 			const kept = failed(
 				batch,
 				RETRYABLE.has(response.status),
@@ -583,8 +692,16 @@ export const createOtlpTracerProvider = (
 			return !kept;
 		} catch (error) {
 			recordTelemetryFailure('export', part, error);
-			const kept = failed(batch, true, early);
-			report(error, size);
+			activeSize = 0;
+			const kept = failed(batch, !(error instanceof InvalidAnswer), early);
+			report(
+				new Error(
+					error instanceof InvalidAnswer
+						? 'Invalid OTLP response'
+						: 'OTLP export failed'
+				),
+				size
+			);
 
 			return !kept;
 		} finally {
@@ -594,7 +711,16 @@ export const createOtlpTracerProvider = (
 
 	/* One export at a time; everyone who asks meanwhile waits for that one. */
 	const exportBatch = (): Promise<boolean> => {
-		running ??= sendBatch().finally(() => {
+		if (running) return running;
+		if (scheduled !== undefined) {
+			clearTimeout(scheduled);
+			scheduled = undefined;
+		}
+		// Publish the promise before calling an instrumented fetcher. It may end a span synchronously.
+		const batch = Promise.withResolvers<boolean>();
+		running = batch.promise;
+		function finish() {
+			activeSize = 0;
 			running = undefined;
 			count();
 			schedule(
@@ -604,12 +730,20 @@ export const createOtlpTracerProvider = (
 						? 0
 						: scheduledDelayMs
 			);
-		});
+		}
+		void sendBatch().then(
+			(result) => {
+				finish();
+				batch.resolve(result);
+			},
+			() => {
+				finish();
+				batch.resolve(false);
+			}
+		);
 		count();
-
-		return running;
+		return batch.promise;
 	};
-
 	const flush = async (): Promise<void> => {
 		if (running !== undefined) await running;
 		if (scheduled !== undefined) {
@@ -624,19 +758,21 @@ export const createOtlpTracerProvider = (
 		}
 	};
 
-	const shutdown = async (): Promise<void> => {
-		closed = true;
-		if (scheduled !== undefined) {
-			clearTimeout(scheduled);
-			scheduled = undefined;
-		}
-		await flush();
-		// Nothing will send these any more.
-		recordSpans(0, waiting());
-		queue.length = 0;
-		held = undefined;
-		count();
-	};
+	let closing: Promise<void> | undefined;
+	const shutdown = (): Promise<void> =>
+		(closing ??= (async () => {
+			closed = true;
+			if (scheduled !== undefined) {
+				clearTimeout(scheduled);
+				scheduled = undefined;
+			}
+			await flush();
+			// Nothing will send these any more.
+			recordSpans(0, waiting());
+			queue.length = 0;
+			held = undefined;
+			count();
+		})());
 
 	const buildSpan = (
 		scopeName: string,
@@ -668,6 +804,7 @@ export const createOtlpTracerProvider = (
 					name: eventName,
 					time: time !== undefined ? nanoseconds(time) : hrClock()
 				};
+				if (events.length >= MAX_EVENT_COUNT) return self;
 				if (attrs !== undefined) event.attributes = attrs;
 				events.push(event);
 				return self;
@@ -676,36 +813,41 @@ export const createOtlpTracerProvider = (
 				if (ended) return;
 				ended = true;
 				if (!sampledForExport) return;
-				const record: EndedSpan = {
-					attributes,
-					endTime: endTime !== undefined ? nanoseconds(endTime) : hrClock(),
-					events,
-					kind: spanOptions.kind ?? 0,
-					name: currentName,
-					scopeName,
-					...(scopeVersion !== undefined ? { scopeVersion } : {}),
-					spanId,
-					startTime:
-						spanOptions.startTime !== undefined
-							? nanoseconds(spanOptions.startTime)
-							: startTime,
-					status,
-					traceId,
-					...(parentSpanId !== undefined ? { parentSpanId } : {})
-				};
-				enqueue(record);
+				try {
+					const record: EndedSpan = {
+						attributes: clean(attributes),
+						endTime: endTime !== undefined ? nanoseconds(endTime) : hrClock(),
+						events: events.map((event) => ({
+							...event,
+							name: label(event.name),
+							attributes: clean(event.attributes ?? {})
+						})),
+						kind: spanOptions.kind ?? 0,
+						name: label(currentName),
+						scopeName: label(scopeName),
+						...(scopeVersion !== undefined ? { scopeVersion } : {}),
+						spanId,
+						startTime:
+							spanOptions.startTime !== undefined
+								? nanoseconds(spanOptions.startTime)
+								: startTime,
+						status: { code: status.code },
+						traceId,
+						...(parentSpanId !== undefined ? { parentSpanId } : {})
+					};
+					enqueue(record);
+				} catch {
+					recordSpans(0, 1);
+					report(new Error('OTLP span projection failed'), 1);
+				}
 			},
 			isRecording: () => !ended && sampledForExport,
 			recordException: (exception, time) => {
 				if (!sampledForExport || ended) return;
-				const message =
-					exception instanceof Error ? exception.message : String(exception);
-				const exAttrs: Attributes = { 'exception.message': message };
-				if (exception instanceof Error) {
-					if (exception.name) exAttrs['exception.type'] = exception.name;
-					if (exception.stack)
-						exAttrs['exception.stacktrace'] = exception.stack;
-				}
+				if (events.length >= MAX_EVENT_COUNT) return;
+				const exAttrs: Attributes = {
+					'exception.type': exception instanceof Error ? 'Error' : 'unknown'
+				};
 				const event: SpanEventRecord = {
 					attributes: exAttrs,
 					name: 'exception',
@@ -728,7 +870,7 @@ export const createOtlpTracerProvider = (
 				status = s;
 				return self;
 			},
-			spanContext: () => ctx,
+			spanContext: () => ({ ...ctx }),
 			updateName: (next) => {
 				if (!sampledForExport || ended) return self;
 				currentName = next;
@@ -750,12 +892,27 @@ export const createOtlpTracerProvider = (
 				const span = tracer.startSpan(name, opts);
 				return fn(span);
 			},
-			startSpan: (name, spanOptions = {}) => {
-				const sampled = isSampled(sampleRatio);
+			startSpan: (name, spanOptions: SpanOptions = {}) => {
+				const parent = spanOptions.root ? undefined : spanOptions.parent;
+				if (
+					parent &&
+					(!validTraceId(parent.traceId) ||
+						!validSpanId(parent.spanId) ||
+						!Number.isInteger(parent.traceFlags) ||
+						parent.traceFlags < 0 ||
+						parent.traceFlags > 255)
+				)
+					throw new Error('Invalid parent context');
+				const sampled = parent
+					? (parent.traceFlags & TRACE_FLAGS_SAMPLED) !== 0
+					: isSampled(sampleRatio);
 				if (sampled) counters.sampled += 1;
 				else counters.notSampled += 1;
-				const traceId = idGen.generateTraceId();
+				const traceId =
+					parent?.traceId.toLowerCase() ?? idGen.generateTraceId();
 				const spanId = idGen.generateSpanId();
+				if (!validSpanId(spanId) || !validTraceId(traceId))
+					throw new Error('Invalid generated span context');
 				return buildSpan(
 					scopeName,
 					scopeVersion,
@@ -763,7 +920,7 @@ export const createOtlpTracerProvider = (
 					spanOptions,
 					traceId,
 					spanId,
-					undefined,
+					parent?.spanId.toLowerCase(),
 					sampled
 				);
 			}

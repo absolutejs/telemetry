@@ -5,6 +5,26 @@
 		{
 			"changes": [
 				{
+					"kind": "breaking",
+					"migration": {
+						"instruction": "Use HTTPS except loopback, disable redirects in custom fetchers and migrate to sanitized error hooks. Pass parent contexts explicitly and replace zero IDs. See README.",
+						"manual": true
+					},
+					"summary": "Serialize reentrant OTLP exports, bound pending work and responses, filter sensitive attributes and support explicit parent sampling.",
+					"symbols": [
+						"SpanOptions",
+						"OtlpExporterOptions",
+						"createOtlpTracerProvider",
+						"projectStoredSpan"
+					]
+				}
+			],
+			"date": "2026-12-21",
+			"version": "0.5.0"
+		},
+		{
+			"changes": [
+				{
 					"kind": "fixed",
 					"summary": "An `additionalAttributes` that throws no longer fails the agent's event; the span goes without the extras.",
 					"symbols": [

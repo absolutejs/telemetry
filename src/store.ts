@@ -1,4 +1,13 @@
 import {
+  attributesFrom,
+  bounded,
+  MAX_ATTRIBUTE_STRING_LENGTH,
+  MAX_EVENT_COUNT,
+  MAX_NAME_LENGTH,
+  validSpanId,
+  validTraceId,
+} from "./projection";
+import {
   recordSpans,
   recordTelemetryFailure,
   recordTelemetryProblem,
@@ -188,81 +197,7 @@ export type StoredSpanProjectionOptions = {
   serviceName?: string;
 };
 
-const MAX_ATTRIBUTE_COUNT = 128;
-const MAX_ATTRIBUTE_KEY_LENGTH = 256;
-const MAX_ATTRIBUTE_STRING_LENGTH = 4_096;
-const MAX_EVENT_COUNT = 128;
 const MAX_LINK_COUNT = 128;
-const MAX_NAME_LENGTH = 512;
-const SECRET_ATTRIBUTE =
-  /(^|[._-])(authorization|cookie|credential|password|secret|token|api[._-]?key)($|[._-])/i;
-const PAYLOAD_ATTRIBUTE =
-  /^(db\.statement|http\.(request|response)\.body|messaging\.message\.body|rpc\.(request|response)\.metadata)$/i;
-
-const validTraceId = (value: string) => /^[0-9a-f]{32}$/i.test(value);
-const validSpanId = (value: string) => /^[0-9a-f]{16}$/i.test(value);
-
-/* PostgreSQL refuses a NUL in text, and one would lose the whole batch. */
-const bounded = (value: string, maximum: number) =>
-  value.replaceAll("\0", "").slice(0, maximum);
-
-const sanitizeUrl = (value: string) => {
-  try {
-    const url = new URL(value);
-    url.hash = "";
-    url.search = "";
-    return url.toString();
-  } catch {
-    return value.split(/[?#]/u, 1)[0] ?? "";
-  }
-};
-
-const scalar = (
-  value: unknown,
-  key: string,
-  redact: (value: string) => string,
-): TelemetryAttributeScalar | undefined => {
-  if (typeof value === "boolean" || typeof value === "number")
-    return Number.isFinite(value) || typeof value === "boolean"
-      ? value
-      : undefined;
-  if (typeof value !== "string") return undefined;
-  const safe = /(^|[._-])url$/i.test(key) ? sanitizeUrl(value) : value;
-  return bounded(redact(safe), MAX_ATTRIBUTE_STRING_LENGTH);
-};
-
-const attributesFrom = (
-  input: Record<string, unknown> | undefined,
-  redact: (value: string) => string,
-  attributeFilter: (key: string) => boolean,
-): TelemetryAttributes => {
-  const entries: Array<[string, TelemetryAttributeValue]> = [];
-  for (const [rawKey, rawValue] of Object.entries(input ?? {})) {
-    if (entries.length >= MAX_ATTRIBUTE_COUNT) break;
-    const key = bounded(rawKey, MAX_ATTRIBUTE_KEY_LENGTH);
-    if (
-      !key ||
-      SECRET_ATTRIBUTE.test(key) ||
-      PAYLOAD_ATTRIBUTE.test(key) ||
-      !attributeFilter(key)
-    )
-      continue;
-    if (Array.isArray(rawValue)) {
-      const values = rawValue
-        .slice(0, MAX_ATTRIBUTE_COUNT)
-        .map((value) => scalar(value, key, redact))
-        .filter(
-          (value): value is TelemetryAttributeScalar => value !== undefined,
-        );
-      if (values.length > 0) entries.push([key, values]);
-      continue;
-    }
-    const value = scalar(rawValue, key, redact);
-    if (value !== undefined) entries.push([key, value]);
-  }
-  return Object.fromEntries(entries);
-};
-
 const unixNano = ([seconds, nanoseconds]: HrTime) =>
   (BigInt(seconds) * 1_000_000_000n + BigInt(nanoseconds)).toString();
 

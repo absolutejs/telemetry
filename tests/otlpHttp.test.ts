@@ -60,7 +60,7 @@ const makeFetchMock = (
 const baseOptions = (
 	overrides: Partial<OtlpExporterOptions> = {}
 ): OtlpExporterOptions => ({
-	endpoint: 'http://collector.test/v1/traces',
+	endpoint: 'https://collector.test/v1/traces',
 	idGenerator: (() => {
 		let span = 0;
 		let trace = 0;
@@ -103,7 +103,7 @@ describe('startSpan / end / flush', () => {
 
 		expect(calls).toHaveLength(1);
 		expect(calls[0]?.method).toBe('POST');
-		expect(calls[0]?.url).toBe('http://collector.test/v1/traces');
+		expect(calls[0]?.url).toBe('https://collector.test/v1/traces');
 		expect(calls[0]?.headers['content-type']).toBe('application/json');
 		const payload = calls[0]?.body as {
 			resourceSpans: Array<{
@@ -242,10 +242,10 @@ describe('events + status + exceptions', () => {
 		]);
 		const exception = exported.events.find((e) => e.name === 'exception');
 		const keys = exception?.attributes.map((a) => a.key) ?? [];
-		expect(keys).toContain('exception.message');
+		expect(keys).not.toContain('exception.message');
 		expect(keys).toContain('exception.type');
 		expect(exported.status.code).toBe(2);
-		expect(exported.status.message).toBe('boom');
+		expect(exported.status.message).toBeUndefined();
 	});
 });
 
@@ -369,7 +369,7 @@ describe('error handling', () => {
 		provider.getTracer('test').startSpan('x').end();
 		await provider.flush();
 		expect(provider.metrics().batchErrors).toBe(1);
-		expect((errors[0] as Error).message).toBe('network down');
+		expect((errors[0] as Error).message).toBe('OTLP export failed');
 	});
 });
 
