@@ -1,6 +1,6 @@
 {
   "name": "@absolutejs/telemetry",
-  "version": "0.5.0",
+  "version": "0.5.1",
   "description": "Tiny shared OpenTelemetry substrate for the AbsoluteJS ecosystem. Type-replicates @opentelemetry/api's Tracer/Span shape, ships noop implementations + a tracerOrNoop helper + a zero-dep OTLP-HTTP-JSON span exporter (/otlp-http subpath), and pins ABS_ATTRS semantic conventions so spans from runtime / sync / queue / router / secrets all use the same attribute names.",
   "repository": {
     "type": "git",
@@ -78,7 +78,8 @@
       "import": "./manifest.mjs",
       "default": "./manifest.mjs"
     },
-    "./manifest.json": "./manifest.json"
+    "./manifest.json": "./manifest.json",
+    "./diagnostics": "./diagnostics.mjs"
   },
   "peerDependencies": {
     "@absolutejs/health": ">=0.6.0 <0.8.0",
@@ -99,9 +100,12 @@
     "dist",
     "manifest.json",
     "manifest.mjs",
-    "manifest.d.mts"
+    "manifest.d.mts",
+    "diagnostics.mjs"
   ],
   "absolutejs": {
-    "manifestContract": 2
+    "manifestContract": 2,
+    "doctorContract": 1,
+    "doctorHostChecks": true
   }
 }
